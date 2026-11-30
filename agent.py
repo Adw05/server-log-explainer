@@ -235,31 +235,31 @@ def _normalize_report(report: IncidentReport, parse_summary: ParseSummary) -> In
     )
 
 
-def _run_gemini_agent(
-    parse_summary: ParseSummary,
-    selected_clusters: list[LogCluster],
-    runbook_sections: list[RunbookSection],
+GEMINI_FALLBACK_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+)
+
+
+def _call_gemini_model(
+    client: genai.Client,
+    model_name: str,
+    base_prompt: str,
 ) -> IncidentReport:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set in the environment or .env file.")
-
-    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    client = genai.Client(api_key=api_key)
-    base_prompt = _build_user_prompt(parse_summary, selected_clusters, runbook_sections)
-
-    investigation_response = client.models.generate_content(
+    chat = client.chats.create(
         model=model_name,
-        contents=(
-            f"{base_prompt}\n\n"
-            "First, use search_runbooks_tool if you need any additional runbook sections for clusters not fully covered above, "
-            "and summarize key root causes and citations concisely."
-        ),
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             tools=[search_runbooks_tool],
             temperature=0.1,
         ),
+    )
+    investigation_response = chat.send_message(
+        f"{base_prompt}\n\n"
+        "First, use search_runbooks_tool if you need any additional runbook sections for clusters not fully covered above, "
+        "and summarize key root causes and citations concisely."
     )
 
     investigation_notes = investigation_response.text or ""
@@ -277,6 +277,36 @@ def _run_gemini_agent(
     if structured_response.parsed is not None and isinstance(structured_response.parsed, IncidentReport):
         return structured_response.parsed
     return IncidentReport.model_validate_json(structured_response.text)
+
+
+def _run_gemini_agent(
+    parse_summary: ParseSummary,
+    selected_clusters: list[LogCluster],
+    runbook_sections: list[RunbookSection],
+) -> IncidentReport:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set in the environment or .env file.")
+
+    configured_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    candidates = [configured_model, *[m for m in GEMINI_FALLBACK_MODELS if m != configured_model]]
+    client = genai.Client(api_key=api_key)
+    base_prompt = _build_user_prompt(parse_summary, selected_clusters, runbook_sections)
+
+    last_error: Exception | None = None
+    for model_name in candidates:
+        try:
+            return _call_gemini_model(client, model_name, base_prompt)
+        except Exception as exc:
+            error_text = str(exc)
+            if "404" in error_text or "503" in error_text or "UNAVAILABLE" in error_text or "NOT_FOUND" in error_text:
+                last_error = exc
+                continue
+            raise
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No Gemini model candidates were available.")
 
 
 def _run_azure_agent(
