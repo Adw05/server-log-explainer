@@ -17,7 +17,7 @@ from models import (
 )
 from parser import parse_and_cluster_logs, redact_pii
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 RUNBOOKS_DIR = Path(__file__).resolve().parent / "runbooks"
 SECTION_HEADER_PATTERN = re.compile(r"^##\s+\[(RB-[A-Z0-9-]+)\]\s+(.+)$")
@@ -240,7 +240,25 @@ GEMINI_FALLBACK_MODELS = (
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
 )
+
+PATH_ENV_VARS = (
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+)
+
+
+def _sanitize_path_env_vars() -> None:
+    for env_name in PATH_ENV_VARS:
+        env_value = os.environ.get(env_name)
+        if env_value and not Path(env_value).exists():
+            os.environ.pop(env_name, None)
 
 
 def _call_gemini_model(
@@ -288,9 +306,10 @@ def _run_gemini_agent(
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not set in the environment or .env file.")
 
+    _sanitize_path_env_vars()
     configured_model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
     candidates = [configured_model, *[m for m in GEMINI_FALLBACK_MODELS if m != configured_model]]
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=25000))
     base_prompt = _build_user_prompt(parse_summary, selected_clusters, runbook_sections)
 
     last_error: Exception | None = None
@@ -299,7 +318,7 @@ def _run_gemini_agent(
             return _call_gemini_model(client, model_name, base_prompt)
         except Exception as exc:
             error_text = str(exc)
-            if "404" in error_text or "503" in error_text or "UNAVAILABLE" in error_text or "NOT_FOUND" in error_text:
+            if any(code in error_text for code in ("404", "503", "504", "UNAVAILABLE", "NOT_FOUND", "DEADLINE_EXCEEDED")):
                 last_error = exc
                 continue
             raise

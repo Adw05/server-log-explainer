@@ -1,4 +1,6 @@
+import os
 from agent import (
+    _sanitize_path_env_vars,
     build_offline_baseline_report,
     get_active_provider,
     is_provider_configured,
@@ -58,3 +60,16 @@ def test_provider_toggle_reads_gemini_and_azure(monkeypatch):
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
     ok, _ = is_provider_configured()
     assert ok is True
+
+
+def test_sanitize_path_env_vars_removes_missing_cert_paths(monkeypatch, tmp_path):
+    missing_cert = str(tmp_path / "missing_cert.pem")
+    existing_cert = tmp_path / "valid_cert.pem"
+    existing_cert.write_text("cert", encoding="utf-8")
+
+    monkeypatch.setenv("SSL_CERT_FILE", missing_cert)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(existing_cert))
+    _sanitize_path_env_vars()
+
+    assert "SSL_CERT_FILE" not in os.environ
+    assert os.environ["REQUESTS_CA_BUNDLE"] == str(existing_cert)
